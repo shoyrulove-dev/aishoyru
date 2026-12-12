@@ -1,5 +1,11 @@
 # Chuyển ShoyruAI từ Vercel sang Cloudflare Workers
 
+## Quant Polymarket
+
+Chỉ chạy nghiên cứu và paper trade. Vị thế không còn trong top tín hiệu được tra cứu riêng qua API công khai; nếu thiếu giá YES hợp lệ thì không tự chốt. Backtest và số lệnh đủ điều kiện xét vốn sử dụng dữ liệu theo phương pháp giá YES mới, không trộn lệnh cũ khi xét vốn.
+
+Đặt `POLYMARKET_AI_REVIEW_ENABLED=true` ở runtime nếu muốn bật phản biện trả phí. Lịch quant dùng key Shoptaikhoan hiện có để gửi tối đa một yêu cầu cho mỗi tuần đã kết thúc, với số liệu tổng hợp, không retry khi lỗi. Kết quả lưu riêng trong MongoDB để rà soát; không dùng để đặt lệnh, tự thay đổi chiến lược hoặc bật giao dịch thật.
+
 Ngày 25/11/2026, tên miền `shoyruai.blissbiovn.com` trả HTTP 402 từ Vercel với mã `DEPLOYMENT_DISABLED`. Đây là trạng thái của deployment, không xác nhận nguyên nhân cụ thể. Kiểm tra Billing/Usage trong Vercel chỉ khi cần khôi phục Vercel để rollback.
 
 ## 1. Chuẩn bị biến môi trường

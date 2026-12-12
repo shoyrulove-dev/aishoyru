@@ -9,6 +9,8 @@ CRON_SECRET=
 GROQ_API_KEY=
 # Optional last-resort OpenAI-compatible fallback (Shoptaikhoan key only).
 SHOPTAIKHOAN_API_KEY=
+# Optional: at most one paid research review per completed week (cron only).
+POLYMARKET_AI_REVIEW_ENABLED=false
 # GROQ_MODEL=openai/gpt-oss-20b
 # OPENAI_API_KEY=
 # GEMINI_API_KEY=

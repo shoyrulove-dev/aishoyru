@@ -1,4 +1,5 @@
 import type { Db } from "mongodb";
+import { yesOutcomePrice } from "./paper-market-data";
 
 const GAMMA_URL = "https://gamma-api.polymarket.com";
 const DATA_URL = "https://data-api.polymarket.com/v2";
@@ -9,7 +10,9 @@ type RawMarket = {
   question?: string;
   conditionId?: string;
   slug?: string;
+  outcomes?: string;
   outcomePrices?: string;
+  closed?: boolean;
   liquidityNum?: number;
   volume24hr?: number;
   bestBid?: number;
@@ -93,6 +96,7 @@ type PaperPosition = {
   assumedFeeUsdc: number;
   assumedSlippageUsdc?: number;
   assumedTradingCostUsdc?: number;
+  priceBasis?: "yes-v2";
   openedAt: Date;
   updatedAt: Date;
   closedAt?: Date;
@@ -217,7 +221,7 @@ function buildSignals(markets: RawMarket[], trades: RawTrade[]): PolymarketSigna
   const flow = new Map<string, { buy: number; sell: number; count: number }>();
   for (const trade of trades) {
     const id = String(trade.condition_id || "");
-    if (!id) continue;
+    if (!id || trade.outcome?.trim().toLowerCase() !== "yes" || !["BUY", "SELL"].includes(trade.side || "")) continue;
     const notional = asNumber(trade.size) * asNumber(trade.price);
     const row = flow.get(id) || { buy: 0, sell: 0, count: 0 };
     if (trade.side === "SELL") row.sell += notional;
@@ -266,7 +270,7 @@ function buildSignals(markets: RawMarket[], trades: RawTrade[]): PolymarketSigna
       confidence: score >= 75 ? "cao" : score >= 55 ? "vừa" : "thấp",
       reasons: reasons.length ? reasons : ["chưa đủ giao dịch để kết luận"],
       invalidation: "Bỏ tín hiệu nếu dữ liệu quá 15 phút, spread vượt 3% hoặc thanh khoản giảm dưới 50.000 USDC.",
-      observedPrice: Number.isFinite(Number(market.lastTradePrice)) ? Number(market.lastTradePrice) : null,
+      observedPrice: yesOutcomePrice(market.outcomes, market.outcomePrices),
     } as PolymarketSignal;
   }).sort((a, b) => b.score - a.score).slice(0, 10);
 }
@@ -277,13 +281,13 @@ type BacktestResult = NonNullable<PaperTradingSummary["backtest"]>;
 
 async function runOutOfSampleBacktest(db: Db): Promise<BacktestResult> {
   const runs = await db.collection("polymarket_paper_runs")
-    .find({}, { projection: { snapshotAt: 1, signals: 1 } })
-    .sort({ snapshotAt: 1 })
+    .find({ priceBasis: "yes-v2" }, { projection: { snapshotAt: 1, signals: 1 } })
+    .sort({ snapshotAt: -1 })
     .limit(1500)
     .toArray();
   const observations: Array<{ at: Date; decision: string; entry: number; exit: number }> = [];
   const previous = new Map<string, { at: Date; decision: string; score: number; price: number }>();
-  for (const run of runs) {
+  for (const run of runs.reverse()) {
     const at = new Date(run.snapshotAt as Date);
     for (const raw of Array.isArray(run.signals) ? run.signals : []) {
       const signal = raw as { conditionId?: string; decision?: string; observedPrice?: number };
@@ -291,7 +295,8 @@ async function runOutOfSampleBacktest(db: Db): Promise<BacktestResult> {
       const price = Number(signal.observedPrice);
       if (!id || !Number.isFinite(price) || price <= 0 || price >= 1) continue;
       const old = previous.get(id);
-      if (old?.decision === "BUY" && old.score >= 75 && at.getTime() > old.at.getTime())
+      const gap = old ? at.getTime() - old.at.getTime() : 0;
+      if (old?.decision === "BUY" && old.score >= 75 && gap > 0 && gap <= 20 * 60_000)
         observations.push({ at, decision: old.decision, entry: old.price, exit: price });
       previous.set(id, { at, decision: String(signal.decision || "PASS"), score: Number((raw as { score?: number }).score || 0), price });
     }
@@ -431,17 +436,36 @@ async function updatePaperTrading(db: Db, snapshot: PolymarketResearch) {
   const maxHoldHours = Math.max(1, Number(process.env.POLYMARKET_PAPER_MAX_HOLD_HOURS || 24));
   const byCondition = new Map(snapshot.signals.map((signal) => [signal.conditionId, signal]));
   const open = await positions.find({ status: "open" }).toArray();
+  const ids = [...new Set(open.filter((p) => byCondition.get(p.conditionId)?.observedPrice == null)
+    .map((p) => p.conditionId))].filter(Boolean).slice(0, 20);
+  const marketById = new Map<string, RawMarket>();
+  if (ids.length) {
+    const lookups = await Promise.allSettled([false, true].map((closed) => {
+      const params = new URLSearchParams({ closed: String(closed), limit: String(ids.length) });
+      for (const id of ids) params.append("condition_ids", id);
+      return fetchJson<RawMarket[]>(`${GAMMA_URL}/markets?${params}`, 6_000);
+    }));
+    for (const lookup of lookups) {
+      if (lookup.status !== "fulfilled" || !Array.isArray(lookup.value)) continue;
+      for (const market of lookup.value) {
+        if (market.conditionId && ids.includes(market.conditionId)) marketById.set(market.conditionId, market);
+      }
+    }
+  }
+  const justClosed = new Set<string>();
 
   for (const position of open) {
     const signal = byCondition.get(position.conditionId);
-    if (signal?.observedPrice == null) continue;
-    const price = signal.observedPrice;
+    const market = marketById.get(position.conditionId);
+    const price = signal?.observedPrice ?? yesOutcomePrice(market?.outcomes, market?.outcomePrices);
+    if (price == null || (market?.closed && price !== 0 && price !== 1)) continue;
     const ageHours = (now.getTime() - new Date(position.openedAt).getTime()) / 3_600_000;
     const grossPnl = position.units * (price - position.entryPrice);
-    const shouldClose = ageHours >= maxHoldHours || price <= 0.03 || price >= 0.97 || signal.decision !== "BUY" || signal.score < 60;
+    const weakened = Boolean(signal && (signal.decision !== "BUY" || signal.score < 60));
+    const shouldClose = Boolean(market?.closed) || ageHours >= maxHoldHours || price <= 0.03 || price >= 0.97 || weakened;
     const tradingCost = Number(position.assumedTradingCostUsdc || position.assumedFeeUsdc || 0);
     await positions.updateOne(
-      { _id: position._id },
+      { _id: position._id, status: "open" },
       {
         $set: shouldClose
           ? {
@@ -451,7 +475,7 @@ async function updatePaperTrading(db: Db, snapshot: PolymarketResearch) {
               closedAt: now,
               exitReason: ageHours >= maxHoldHours
                 ? `Hết thời gian giữ giả lập ${maxHoldHours} giờ`
-                : signal.decision !== "BUY" || signal.score < 60
+                : weakened
                   ? "Tín hiệu không còn đạt điều kiện giữ"
                   : "Giá sát biên 0 hoặc 1",
               realizedPnlUsdc: rounded(grossPnl - tradingCost),
@@ -459,6 +483,7 @@ async function updatePaperTrading(db: Db, snapshot: PolymarketResearch) {
           : { currentPrice: price, updatedAt: now },
       },
     );
+    if (shouldClose) justClosed.add(position.conditionId);
   }
 
   const stillOpen = await positions.countDocuments({ status: "open" });
@@ -466,6 +491,7 @@ async function updatePaperTrading(db: Db, snapshot: PolymarketResearch) {
   const candidates = snapshot.signals.filter(
     (signal) =>
       signal.decision === "BUY" &&
+      !justClosed.has(signal.conditionId) &&
       signal.score >= 75 &&
       signal.observedPrice != null &&
       signal.observedPrice >= 0.05 &&
@@ -494,6 +520,7 @@ async function updatePaperTrading(db: Db, snapshot: PolymarketResearch) {
       market: signal.market,
       slug: signal.slug,
       side: "YES",
+      priceBasis: "yes-v2",
       status: "open",
       hypothesis,
       entryPrice: signal.observedPrice,
@@ -513,6 +540,7 @@ async function updatePaperTrading(db: Db, snapshot: PolymarketResearch) {
     {
       $setOnInsert: {
         snapshotAt: snapshot.generatedAt,
+        priceBasis: "yes-v2",
         createdAt: now,
         signals: snapshot.signals.map((signal) => ({
           conditionId: signal.conditionId,
@@ -555,11 +583,16 @@ async function getPaperTradingSummary(db: Db): Promise<PaperTradingSummary> {
   }
   const missing: string[] = [];
   if (paperDays < 30) missing.push(`Cần thêm ${30 - paperDays} ngày paper trade`);
-  if (closed.length < 20) missing.push(`Cần thêm ${20 - closed.length} lệnh mô phỏng đã đóng`);
+  const verifiedClosed = closed.filter((row) => row.priceBasis === "yes-v2");
+  if (verifiedClosed.length < 20) missing.push(`Cần thêm ${20 - verifiedClosed.length} lệnh mô phỏng đã đóng theo giá YES đã xác minh`);
   if (!backtest || backtest.status !== "completed") missing.push("Chưa đủ dữ liệu cho backtest ngoài mẫu");
   else if (backtest.beatsPassBaseline !== true) missing.push("Chiến lược chưa thắng baseline PASS sau phí");
-  if (closed.length >= 20 && realized <= 0) missing.push("Paper trade chưa có lợi nhuận dương sau chi phí");
-  if (closed.length >= 20 && winRate < 0.45) missing.push("Tỷ lệ thắng paper trade chưa đạt 45%");
+  if (verifiedClosed.length >= 20) {
+    const verifiedPnl = verifiedClosed.reduce((sum, row) => sum + Number(row.realizedPnlUsdc || 0), 0);
+    const verifiedWins = verifiedClosed.filter((row) => Number(row.realizedPnlUsdc || 0) > 0).length;
+    if (verifiedPnl <= 0) missing.push("Paper trade theo giá YES chưa có lợi nhuận dương sau chi phí");
+    if (verifiedWins / verifiedClosed.length < 0.45) missing.push("Tỷ lệ thắng paper trade theo giá YES chưa đạt 45%");
+  }
   if (maxDrawdown > Number(process.env.POLYMARKET_MAX_DRAWDOWN_USDC || 5)) missing.push("Drawdown vượt mức cho phép");
   return {
     mode: "paper-only",
