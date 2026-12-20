@@ -27,14 +27,20 @@ export async function GET() {
     db &&
     process.env.BRAVE_SEARCH_API_KEY &&
     usage &&
-    !["success", "failed"].includes(String(usage.lastStatus || "")) &&
-    !usage.probeClaimedAt
+    (!usage.probeClaimedAt ||
+      Date.now() - new Date(usage.probeClaimedAt).getTime() >= 60 * 60 * 1000) &&
+    (String(usage.lastStatus || "") !== "success" ||
+      !usage.lastSuccessAt ||
+      Date.now() - new Date(usage.lastSuccessAt).getTime() >= 6 * 60 * 60 * 1000)
   ) {
     const claim = await db.collection("api_usage").updateOne(
       {
         provider: "brave-search",
         month,
-        probeClaimedAt: { $exists: false },
+          $or: [
+            { probeClaimedAt: { $exists: false } },
+            { probeClaimedAt: { $lte: new Date(Date.now() - 60 * 60 * 1000) } },
+          ],
       },
       { $set: { probeClaimedAt: new Date() }, $inc: { used: 1 } },
     );
