@@ -723,7 +723,18 @@ export async function getPolymarketResearch(db: Db, force = false): Promise<Poly
   if (!force && cached?.generatedAt && Date.now() - new Date(cached.generatedAt).getTime() < CACHE_MS)
     return { ...cached, paperTrading: await getPaperTradingSummary(db) };
 
-  const snapshot = await scanPolymarketResearch();
+  let snapshot: PolymarketResearch;
+  try {
+    snapshot = await scanPolymarketResearch();
+  } catch (error) {
+    if (!cached) throw error;
+    const stale = {
+      ...cached,
+      warning: `${cached.warning} Cảnh báo: nguồn Polymarket đang tạm thời giới hạn; đang dùng snapshot gần nhất.`,
+      paperTrading: await getPaperTradingSummary(db),
+    };
+    return stale;
+  }
   await addHistoricalIndicators(db, snapshot);
   await db.collection("polymarket_research").insertOne(snapshot);
   await db.collection("polymarket_research").deleteMany({
