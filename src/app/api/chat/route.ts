@@ -251,7 +251,7 @@ export async function POST(request: NextRequest) {
         );
         break;
       }
-      throw new Error("Pháº£n há»“i khÃ´ng Ä‘áº¡t tiÃªu chuáº©n tiáº¿ng Viá»‡t");
+      throw new Error("Phản hồi không đạt tiêu chuẩn tiếng Việt");
     } catch (error) {
       await recordProviderFailure(db, provider.name, provider.model, error);
     }
