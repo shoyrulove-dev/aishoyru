@@ -78,6 +78,7 @@ export type PolymarketResearch = {
     label: "hoạt động lớn" | "hoạt động bất thường";
   }>;
   signals: PolymarketSignal[];
+  evaluationSignals?: PolymarketSignal[];
   warning: string;
   paperTrading?: PaperTradingSummary;
 };
@@ -118,6 +119,9 @@ export type PaperTradingSummary = {
   assumedFeeBps: number;
   assumedSlippageBps: number;
   winRate: number;
+  profitFactor: number;
+  losingTrades: number;
+  evaluationWindows: number;
   killSwitch: { active: boolean; reasons: string[] };
   backtest: {
     status: "completed" | "insufficient_data";
@@ -281,7 +285,7 @@ type BacktestResult = NonNullable<PaperTradingSummary["backtest"]>;
 
 async function runOutOfSampleBacktest(db: Db): Promise<BacktestResult> {
   const runs = await db.collection("polymarket_paper_runs")
-    .find({ priceBasis: "yes-v2" }, { projection: { snapshotAt: 1, signals: 1 } })
+    .find({ priceBasis: "yes-v2" }, { projection: { snapshotAt: 1, signals: 1, evaluationSignals: 1 } })
     .sort({ snapshotAt: -1 })
     .limit(1500)
     .toArray();
@@ -289,7 +293,8 @@ async function runOutOfSampleBacktest(db: Db): Promise<BacktestResult> {
   const previous = new Map<string, { at: Date; decision: string; score: number; price: number }>();
   for (const run of runs.reverse()) {
     const at = new Date(run.snapshotAt as Date);
-    for (const raw of Array.isArray(run.signals) ? run.signals : []) {
+    const samples = Array.isArray(run.evaluationSignals) ? run.evaluationSignals : run.signals;
+    for (const raw of Array.isArray(samples) ? samples : []) {
       const signal = raw as { conditionId?: string; decision?: string; observedPrice?: number };
       const id = String(signal.conditionId || "");
       const price = Number(signal.observedPrice);
@@ -317,7 +322,7 @@ async function runOutOfSampleBacktest(db: Db): Promise<BacktestResult> {
     outOfSampleObservations: test.length,
     strategyPnlUsdc: rounded(strategyPnl),
     passBaselinePnlUsdc: 0,
-    beatsPassBaseline: test.length > 0 && strategyPnl > 0,
+    beatsPassBaseline: test.length >= 30 && strategyPnl > 0,
   };
   await db.collection("quant_backtests").updateOne(
     { key: "polymarket-shadow-v1" },
@@ -386,7 +391,7 @@ async function addHistoricalIndicators(db: Db, snapshot: PolymarketResearch) {
   for (const signal of snapshot.signals) {
     if (signal.observedPrice == null) continue;
     const prices = history
-      .flatMap((row) => row.signals || [])
+      .flatMap((row) => row.evaluationSignals || row.signals || [])
       .filter((old) => old.conditionId === signal.conditionId && old.observedPrice != null)
       .map((old) => Number(old.observedPrice))
       .reverse()
@@ -548,6 +553,12 @@ async function updatePaperTrading(db: Db, snapshot: PolymarketResearch) {
           score: signal.score,
           observedPrice: signal.observedPrice,
         })),
+        evaluationSignals: (snapshot.evaluationSignals || snapshot.signals).map((signal) => ({
+          conditionId: signal.conditionId,
+          decision: signal.decision,
+          score: signal.score,
+          observedPrice: signal.observedPrice,
+        })),
       },
     },
     { upsert: true },
@@ -594,6 +605,10 @@ async function getPaperTradingSummary(db: Db): Promise<PaperTradingSummary> {
     if (verifiedWins / verifiedClosed.length < 0.45) missing.push("Tỷ lệ thắng paper trade theo giá YES chưa đạt 45%");
   }
   if (maxDrawdown > Number(process.env.POLYMARKET_MAX_DRAWDOWN_USDC || 5)) missing.push("Drawdown vượt mức cho phép");
+  if (backtest && backtest.status === "completed" && Number(backtest.outOfSampleObservations || 0) < 30)
+    missing.push("Cần ít nhất 30 quan sát ngoài mẫu trước khi xin vốn");
+  const grossWins = closed.reduce((sum, row) => sum + Math.max(0, Number(row.realizedPnlUsdc || 0)), 0);
+  const grossLosses = Math.abs(closed.reduce((sum, row) => sum + Math.min(0, Number(row.realizedPnlUsdc || 0)), 0));
   return {
     mode: "paper-only",
     shadowMode: true,
@@ -608,6 +623,9 @@ async function getPaperTradingSummary(db: Db): Promise<PaperTradingSummary> {
     assumedFeeBps: feeBps,
     assumedSlippageBps: slippageBps,
     winRate: rounded(winRate),
+    profitFactor: rounded(grossLosses ? grossWins / grossLosses : grossWins > 0 ? 99 : 0),
+    losingTrades: closed.filter((row) => Number(row.realizedPnlUsdc || 0) < 0).length,
+    evaluationWindows: Number(backtest?.outOfSampleObservations || 0),
     killSwitch,
     backtest: backtest ? {
       status: backtest.status === "completed" ? "completed" : "insufficient_data",
@@ -652,6 +670,7 @@ export async function scanPolymarketResearch(): Promise<PolymarketResearch> {
     uniqueTrades.set(key, trade);
   }
   const trades = [...uniqueTrades.values()];
+  const evaluationSignals = buildSignals(validMarkets, trades);
   return {
     mode: "research-only",
     liveTradingEnabled: false,
@@ -661,7 +680,8 @@ export async function scanPolymarketResearch(): Promise<PolymarketResearch> {
     walletsObserved: new Set(trades.map((trade) => trade.proxy_wallet).filter(Boolean)).size,
     marketsObserved: validMarkets.length,
     unusualWallets: analyseWallets(trades),
-    signals: buildSignals(validMarkets, trades),
+    signals: evaluationSignals.slice(0, 10),
+    evaluationSignals,
     warning: "Đây là nghiên cứu và giao dịch mô phỏng, không phải bằng chứng giao dịch nội gián hay lời khuyên tài chính.",
   };
 }
