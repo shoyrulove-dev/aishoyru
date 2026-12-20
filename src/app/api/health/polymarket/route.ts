@@ -24,6 +24,7 @@ export async function GET() {
         walletsObserved: result.walletsObserved,
         marketsObserved: result.marketsObserved,
         signalsProduced: result.signals.length,
+        evaluationSignals: result.evaluationSignals?.length || result.signals.length,
         paperTrading: result.paperTrading
           ? {
               mode: result.paperTrading.mode,
@@ -33,6 +34,9 @@ export async function GET() {
               realizedPnlUsdc: result.paperTrading.realizedPnlUsdc,
               unrealizedPnlUsdc: result.paperTrading.unrealizedPnlUsdc,
               winRate: result.paperTrading.winRate,
+              profitFactor: result.paperTrading.profitFactor,
+              losingTrades: result.paperTrading.losingTrades,
+              evaluationWindows: result.paperTrading.evaluationWindows,
               assumedFeeBps: result.paperTrading.assumedFeeBps,
               assumedSlippageBps: result.paperTrading.assumedSlippageBps,
               shadowMode: result.paperTrading.shadowMode,
