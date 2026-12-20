@@ -152,20 +152,47 @@ const asNumber = (value: unknown, fallback = 0) => {
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
-async function fetchJson<T>(url: string, timeoutMs = 12_000): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: { accept: "application/json", "user-agent": "ShoyruResearch/1.0" },
-      cache: "no-store",
-    });
-    if (!response.ok) throw new Error(`Polymarket API HTTP ${response.status}`);
-    return (await response.json()) as T;
-  } finally {
-    clearTimeout(timer);
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchJson<T>(url: string, timeoutMs = 12_000, attempts = 3): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { accept: "application/json", "user-agent": "ShoyruResearch/1.1" },
+        cache: "no-store",
+      });
+      if (response.ok) return (await response.json()) as T;
+      const retryAfter = Number(response.headers.get("retry-after"));
+      if (response.status !== 429 && response.status < 500) {
+        throw new Error(`Polymarket API HTTP ${response.status}`);
+      }
+      lastError = new Error(`Polymarket API HTTP ${response.status}`);
+      if (attempt + 1 < attempts) await delay(Number.isFinite(retryAfter) ? retryAfter * 1000 : 700 * (attempt + 1));
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 < attempts) await delay(500 * (attempt + 1));
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw lastError instanceof Error ? lastError : new Error("Polymarket API request failed");
+}
+
+async function mapWithConcurrency<T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>) {
+  const output: R[] = [];
+  let cursor = 0;
+  async function worker() {
+    while (cursor < items.length) {
+      const index = cursor++;
+      output[index] = await fn(items[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  return output;
 }
 
 async function fetchRecentTrades(maxPages = 4, pageSize = 250) {
@@ -660,8 +687,10 @@ export async function scanPolymarketResearch(): Promise<PolymarketResearch> {
     fetchRecentTrades(),
   ]);
   const validMarkets = markets.filter((market) => market.conditionId && market.question);
-  const focusedPages = await Promise.all(
-    validMarkets.slice(0, 10).map((market) => fetchTradesForMarket(String(market.conditionId))),
+  const focusedPages = await mapWithConcurrency(
+    validMarkets.slice(0, 10),
+    3,
+    (market) => fetchTradesForMarket(String(market.conditionId)),
   );
   const uniqueTrades = new Map<string, RawTrade>();
   for (const trade of [...broadTrades, ...focusedPages.flat()]) {
