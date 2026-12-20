@@ -303,7 +303,7 @@ function buildSignals(markets: RawMarket[], trades: RawTrade[]): PolymarketSigna
       invalidation: "Bỏ tín hiệu nếu dữ liệu quá 15 phút, spread vượt 3% hoặc thanh khoản giảm dưới 50.000 USDC.",
       observedPrice: yesOutcomePrice(market.outcomes, market.outcomePrices),
     } as PolymarketSignal;
-  }).sort((a, b) => b.score - a.score).slice(0, 10);
+  }).sort((a, b) => b.score - a.score);
 }
 
 const rounded = (value: number) => Math.round(value * 10_000) / 10_000;
